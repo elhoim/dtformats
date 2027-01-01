@@ -324,6 +324,12 @@ class ChromeCacheFormatTest(test_lib.BaseTestCase):
 
     def testParseFile(self):
         """Tests the ParseFile function."""
+
+        class TestChromeCacheParser(chrome_cache.ChromeCacheParser):
+            """Chrome Cache parser with a signature that cannot be mapped."""
+
+            _UINT32LE = data_format_test.ErrorDataTypeMap(None)
+
         output_writer = test_lib.TestOutputWriter()
         test_parser = chrome_cache.ChromeCacheParser(
             debug=True, output_writer=output_writer
@@ -343,7 +349,7 @@ class ChromeCacheFormatTest(test_lib.BaseTestCase):
             with self.assertRaisesRegex(errors.ParseError, "signature: 0x00000001"):
                 test_parser.ParseFile(path)
 
-            test_parser._UINT32LE = data_format_test.ErrorDataTypeMap(None)
+            test_parser = TestChromeCacheParser()
 
             with self.assertRaisesRegex(errors.ParseError, "signature with error"):
                 test_parser.ParseFile(path)
