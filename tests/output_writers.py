@@ -1,5 +1,7 @@
 """Tests for output writers."""
 
+import contextlib
+import io
 import unittest
 
 from dtformats import output_writers
@@ -27,6 +29,19 @@ class StdoutWriterTest(test_lib.BaseTestCase):
         test_writer = output_writers.StdoutWriter()
 
         test_writer.WriteText("")
+
+    def testWriteValue(self):
+        """Tests the WriteValue function."""
+        test_writer = output_writers.StdoutWriter()
+
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            test_writer.WriteValue("Description", "value")
+            test_writer.WriteValue("\tName", 1)
+
+        self.assertEqual(
+            output.getvalue(),
+            "Description\t\t\t\t\t\t\t\t: value\n\tName\t\t\t\t\t\t\t\t: 1\n",
+        )
 
 
 if __name__ == "__main__":

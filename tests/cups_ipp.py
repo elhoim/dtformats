@@ -1,8 +1,11 @@
 """Tests for CUPS Internet Printing Protocol (IPP) files."""
 
+import io
+import struct
 import unittest
 
 from dtformats import cups_ipp
+from dtformats import errors
 
 from tests import test_lib
 
@@ -56,6 +59,53 @@ class CupsIppFileTest(test_lib.BaseTestCase):
         self._SkipIfPathNotExists(test_file_path)
 
         test_file.Open(test_file_path)
+
+    def testReadAttribute(self):
+        """Tests the _ReadAttribute function."""
+        output_writer = test_lib.TestOutputWriter()
+        test_file = cups_ipp.CupsIppFile(debug=True, output_writer=output_writer)
+
+        # A date-time and a resolution attribute named "a".
+        data = struct.pack(">BH1sH", 0x31, 1, b"a", 11) + self._DATE_TIME_VALUE_DATA
+        test_file._ReadAttribute(io.BytesIO(data))
+
+        output = "".join(output_writer.output)
+        self.assertIn(": 2022-07-07 00:18:26.0\n", output)
+
+        output_writer.output = []
+        data = struct.pack(">BH1sH9s", 0x32, 1, b"a", 9, bytes(9))
+        file_object = io.BytesIO(data)
+        test_file._ReadAttribute(file_object)
+
+        self.assertEqual(file_object.tell(), len(data))
+        self.assertNotIn("Value\t", "".join(output_writer.output))
+
+    def testReadAttributesGroup(self):
+        """Tests the _ReadAttributesGroup function."""
+        test_file = cups_ipp.CupsIppFile()
+
+        with self.assertRaisesRegex(errors.ParseError, "tag value: 0x0f"):
+            test_file._ReadAttributesGroup(io.BytesIO(b"\x0f"))
+
+    def testReadBooleanValue(self):
+        """Tests the _ReadBooleanValue function."""
+        test_file = cups_ipp.CupsIppFile()
+
+        self.assertFalse(test_file._ReadBooleanValue(b"\x00"))
+        self.assertTrue(test_file._ReadBooleanValue(b"\x01"))
+
+        with self.assertRaisesRegex(errors.ParseError, "boolean value"):
+            test_file._ReadBooleanValue(b"\x02")
+
+    def testReadValuesWithCutData(self):
+        """Tests the date-time and integer value functions with cut data."""
+        test_file = cups_ipp.CupsIppFile()
+
+        with self.assertRaisesRegex(errors.ParseError, "date-time value"):
+            test_file._ReadDateTimeValue(self._DATE_TIME_VALUE_DATA[:5], 0)
+
+        with self.assertRaisesRegex(errors.ParseError, "integer value"):
+            test_file._ReadIntegerValue(b"\x00\x01", 0)
 
 
 if __name__ == "__main__":

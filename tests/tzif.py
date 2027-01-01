@@ -1,9 +1,13 @@
 """Tests for Time zone information files (TZif)."""
 
+import io
+import struct
 import unittest
 
+from dtformats import errors
 from dtformats import tzif
 
+from tests import data_format as data_format_test
 from tests import test_lib
 
 
@@ -69,6 +73,52 @@ class TimeZoneInformationFileTest(test_lib.BaseTestCase):
         self._SkipIfPathNotExists(test_file_path)
 
         test_file.Open(test_file_path)
+
+
+class TimeZoneInformationFileErrorTest(test_lib.BaseTestCase):
+    """Time zone information file (TZif) error tests."""
+
+    # pylint: disable=protected-access
+
+    def testReadFileHeaderWithUnsupportedValues(self):
+        """Tests the _ReadFileHeader function with unsupported values."""
+        test_file = tzif.TimeZoneInformationFile()
+
+        data = struct.pack(">4sB15x6I", b"TZix", 0x32, 0, 0, 0, 0, 0, 0)
+        with self.assertRaisesRegex(errors.ParseError, "file signature"):
+            test_file._ReadFileHeader(io.BytesIO(data))
+
+        data = struct.pack(">4sB15x6I", b"TZif", 0x31, 0, 0, 0, 0, 0, 0)
+        with self.assertRaisesRegex(errors.ParseError, "format version: 49"):
+            test_file._ReadFileHeader(io.BytesIO(data))
+
+    def testReadTransitionTimesWithMappingError(self):
+        """Tests the transition time functions with a mapping error."""
+
+        class TestTimeZoneInformationFile(
+            data_format_test.ErrorDataTypeMapMixin, tzif.TimeZoneInformationFile
+        ):
+            """Time zone information file where the times cannot be mapped."""
+
+            _error_data_type_maps = (
+                "tzif_transition_time_index",
+                "tzif_transition_times_32bit",
+                "tzif_transition_times_64bit",
+            )
+
+        test_file = TestTimeZoneInformationFile()
+        data_type_map = tzif.TimeZoneInformationFile()._GetDataTypeMap(
+            "tzif_file_header"
+        )
+        file_header = data_type_map.CreateStructureValues(number_of_transition_times=1)
+
+        for function, error_message in (
+            (test_file._ReadTransitionTimeIndex, "transition time index"),
+            (test_file._ReadTransitionTimes32bit, "32-bit transition times"),
+            (test_file._ReadTransitionTimes64bit, "64-bit transition times"),
+        ):
+            with self.assertRaisesRegex(errors.ParseError, error_message):
+                function(io.BytesIO(bytes(8)), file_header)
 
 
 if __name__ == "__main__":

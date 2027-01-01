@@ -1,9 +1,17 @@
 """Tests for Apple Unified Logging and Activity Tracing files."""
 
 import collections
+import contextlib
 import io
+import os
+import struct
+import tempfile
 import unittest
 import uuid
+
+import lz4.block
+
+from dtfabric.runtime import fabric as dtfabric_fabric
 
 from dtformats import errors
 from dtformats import unified_logging
@@ -4560,6 +4568,1446 @@ class UUIDTextFileTest(test_lib.BaseTestCase):
 
         test_file.Open(test_file_path)
         test_file.Close()
+
+
+_BOOT_IDENTIFIER = uuid.UUID("00000000-1111-2222-3333-444444444444")
+_MAIN_UUID = uuid.UUID("aaaaaaaa-0000-0000-0000-000000000001")
+_DSC_UUID = uuid.UUID("bbbbbbbb-0000-0000-0000-000000000002")
+_LIBRARY_UUID = uuid.UUID("cccccccc-0000-0000-0000-000000000003")
+_IMAGE_UUID = uuid.UUID("dddddddd-0000-0000-0000-000000000004")
+
+# The offset of the strings of the uuidtext files and shared-cache ranges.
+_STRINGS_OFFSET = 0x1000
+_STRINGS = b"value %d and %s\x00plain\x00name\x00"
+_PLAIN_OFFSET = _STRINGS_OFFSET + 16
+_NAME_OFFSET = _STRINGS_OFFSET + 22
+
+_TIMESYNC_FILENAME = "0000000000000001.timesync"
+
+
+def _Pad(data):
+    """Pads data with zero bytes to a multiple of 8 bytes.
+
+    Args:
+      data (bytes): data.
+
+    Returns:
+      bytes: padded data.
+    """
+    return data.ljust((len(data) + 7) & ~7, b"\x00")
+
+
+def _CreateUUIDTextFile(image_path, major_version=2):
+    """Creates uuidtext file data.
+
+    Args:
+      image_path (bytes): image path.
+      major_version (Optional[int]): major format version.
+
+    Returns:
+      bytes: file data.
+    """
+    header = struct.pack(
+        "<4sIIIII",
+        b"\x99\x88\x77\x66",
+        major_version,
+        1,
+        1,
+        _STRINGS_OFFSET,
+        len(_STRINGS),
+    )
+    return header + _STRINGS + image_path + b"\x00"
+
+
+def _CreateDSCFile(signature=b"hcsd", major_version=2):
+    """Creates shared-cache strings (dsc) file data.
+
+    Args:
+      signature (Optional[bytes]): file signature.
+      major_version (Optional[int]): major format version.
+
+    Returns:
+      bytes: file data.
+    """
+    strings_offset = 16 + 24 + 32
+    path_offset = strings_offset + len(_STRINGS)
+    header = struct.pack("<4sHHII", signature, major_version, 0, 1, 1)
+    range_descriptor = struct.pack(
+        "<QIIQ", _STRINGS_OFFSET, strings_offset, len(_STRINGS), 0
+    )
+    uuid_descriptor = struct.pack(
+        "<QI16sI", 0x100000, 0x1000, _IMAGE_UUID.bytes, path_offset
+    )
+    return b"".join(
+        [header, range_descriptor, uuid_descriptor, _STRINGS, b"/dsc/image\x00"]
+    )
+
+
+def _CreateTimesyncBootRecord(boot_identifier=_BOOT_IDENTIFIER):
+    """Creates a timesync boot record.
+
+    Args:
+      boot_identifier (Optional[uuid.UUID]): boot identifier.
+
+    Returns:
+      bytes: record data.
+    """
+    return struct.pack(
+        "<2sHI16sIIqiI",
+        b"\xb0\xbb",
+        48,
+        0,
+        boot_identifier.bytes,
+        1,
+        1,
+        5000000,
+        0,
+        0,
+    )
+
+
+def _CreateTimesyncSyncRecord(kernel_time, timestamp):
+    """Creates a timesync sync record.
+
+    Args:
+      kernel_time (int): kernel time.
+      timestamp (int): timestamp.
+
+    Returns:
+      bytes: record data.
+    """
+    return struct.pack("<2sHIQqiI", b"Ts", 32, 0, kernel_time, timestamp, 0, 0)
+
+
+def _CreateChunk(chunk_tag, data):
+    """Creates a chunk, including its header and alignment padding.
+
+    Args:
+      chunk_tag (int): chunk tag.
+      data (bytes): chunk data.
+
+    Returns:
+      bytes: chunk.
+    """
+    return _Pad(struct.pack("<IIQ", chunk_tag, 0, len(data)) + data)
+
+
+def _CreateHeaderChunk(flags=1):
+    """Creates a header chunk.
+
+    Args:
+      flags (Optional[int]): header flags.
+
+    Returns:
+      bytes: chunk.
+    """
+    data = struct.pack("<IIQiIIiII", 1, 1, 10, 2, 0, 0, 0, 0, flags)
+    data += struct.pack("<IIQ", 0x6100, 8, 20)
+    data += struct.pack("<IIII16s32s", 0x6101, 56, 0, 0, b"build", b"model")
+    data += struct.pack("<II16sII", 0x6102, 24, _BOOT_IDENTIFIER.bytes, 1, 0)
+    data += struct.pack("<II48s", 0x6103, 48, b"/UTC")
+    return _CreateChunk(0x1000, data)
+
+
+def _CreateCatalogChunk(process_entries=1):
+    """Creates a catalog chunk with the process information entry 1@2.
+
+    Args:
+      process_entries (Optional[int]): number of times the process information entry is
+          stored.
+
+    Returns:
+      bytes: chunk.
+    """
+    uuids = _MAIN_UUID.bytes + _DSC_UUID.bytes + _LIBRARY_UUID.bytes
+    strings = b"subsystem\x00category\x00"
+
+    entry = struct.pack(
+        "<HHhhQIIIIII",
+        0,
+        0,
+        0,
+        1,
+        1,
+        2,
+        321,
+        501,
+        0,
+        1,
+        0,
+    )
+    # A single UUID entry that covers load addresses 0x2000 up to 0x3000.
+    entry += struct.pack("<IIHIH", 0x1000, 0, 2, 0x2000, 0)
+    entry += struct.pack("<IIHHH", 1, 0, 7, 0, 10)
+    entry = _Pad(entry)
+
+    sub_chunk = _Pad(struct.pack("<QQIIIHIH", 1000, 2000, 0, 0x100, 1, 0, 1, 0))
+
+    header = struct.pack(
+        "<HHHHH6sQ",
+        len(uuids),
+        len(uuids) + len(strings),
+        process_entries,
+        0,
+        1,
+        b"",
+        1500,
+    )
+    return _CreateChunk(
+        0x600B, header + uuids + strings + entry * process_entries + sub_chunk
+    )
+
+
+def _CreateChunkSetChunk(chunks, compressed=False, marker=b"bv4$"):
+    """Creates a chunk set chunk.
+
+    Args:
+      chunks (list[bytes]): chunks inside the chunk set.
+      compressed (Optional[bool]): True if the chunks should be LZ4 compressed.
+      marker (Optional[bytes]): end of LZ4 block marker.
+
+    Returns:
+      bytes: chunk.
+    """
+    data = b"".join(chunks)
+    if compressed:
+        compressed_data = lz4.block.compress(data, store_size=False)
+        block = struct.pack("<4sII", b"bv41", len(data), len(compressed_data))
+        block += compressed_data
+    else:
+        block = struct.pack("<4sI", b"bv4-", len(data)) + data
+
+    return _CreateChunk(0x600D, block + marker)
+
+
+def _CreateDataItem(value_type, data):
+    """Creates a data item with inline data.
+
+    Args:
+      value_type (int): value type.
+      data (bytes): value data.
+
+    Returns:
+      bytes: data item.
+    """
+    return struct.pack("<BB", value_type, len(data)) + data
+
+
+def _CreateRangeDataItem(value_type, offset, size):
+    """Creates a data item that refers to a range of the values data.
+
+    Args:
+      value_type (int): value type.
+      offset (int): offset of the value in the values data.
+      size (int): size of the value.
+
+    Returns:
+      bytes: data item.
+    """
+    return struct.pack("<BBHH", value_type, 4, offset, size)
+
+
+def _CreateLogData(fields=b"", data_items=(), values_data=b"", load_address=0x100):
+    """Creates firehose tracepoint log data.
+
+    Args:
+      fields (Optional[bytes]): optional fields that follow the load address.
+      data_items (Optional[list[bytes]]): data items.
+      values_data (Optional[bytes]): values data.
+      load_address (Optional[int]): lower part of the load address.
+
+    Returns:
+      bytes: log data.
+    """
+    return b"".join(
+        [
+            struct.pack("<I", load_address),
+            fields,
+            struct.pack("<BB", 0, len(data_items)),
+            *data_items,
+            values_data,
+        ]
+    )
+
+
+def _CreateTracepoint(
+    record_type, log_type, flags, data, string_reference=_PLAIN_OFFSET, time=100
+):
+    """Creates a firehose tracepoint.
+
+    Args:
+      record_type (int): record type.
+      log_type (int): log type.
+      flags (int): flags.
+      data (bytes): tracepoint data.
+      string_reference (Optional[int]): string reference.
+      time (Optional[int]): lower part of the continuous time delta.
+
+    Returns:
+      bytes: tracepoint, including alignment padding.
+    """
+    header = struct.pack(
+        "<BBHIQIHH",
+        record_type,
+        log_type,
+        flags,
+        string_reference,
+        99,
+        time,
+        0,
+        len(data),
+    )
+    return _Pad(header + data)
+
+
+def _CreateFirehoseChunk(tracepoints, private_data=b"", proc_id_lower=2):
+    """Creates a firehose chunk.
+
+    Args:
+      tracepoints (list[bytes]): tracepoints.
+      private_data (Optional[bytes]): private data.
+      proc_id_lower (Optional[int]): lower part of the process identifier.
+
+    Returns:
+      bytes: chunk.
+    """
+    data = b"".join(tracepoints)
+    private_data_virtual_offset = 0
+    if private_data:
+        private_data_virtual_offset = 4096 - len(private_data)
+
+    header = struct.pack(
+        "<QIBBHHHHBBQ",
+        1,
+        proc_id_lower,
+        0,
+        0,
+        0,
+        32 + len(data),
+        private_data_virtual_offset,
+        0,
+        0,
+        0,
+        1000,
+    )
+    return _CreateChunk(0x6001, header + data + private_data)
+
+
+def _CreateOversizeChunk():
+    """Creates an oversize chunk with data reference 5 of process 1@2.
+
+    Returns:
+      bytes: chunk.
+    """
+    data_items = _CreateRangeDataItem(0x22, 0, 4)
+    # The data size is that of the values data that follows the data items.
+    header = struct.pack("<QIBBHQIHHBB", 1, 2, 0, 0, 0, 0, 5, 4, 0, 0, 1)
+    return _CreateChunk(0x6002, header + data_items + b"big\x00" + b"tail")
+
+
+def _CreateSimpleDumpChunk(proc_id_lower=2):
+    """Creates a SimpleDump chunk.
+
+    Args:
+      proc_id_lower (Optional[int]): lower part of the process identifier.
+
+    Returns:
+      bytes: chunk.
+    """
+    header = struct.pack(
+        "<QIBBHQQQ16s16sIII",
+        1,
+        proc_id_lower,
+        0,
+        0x10,
+        0,
+        200,
+        88,
+        0x40,
+        _IMAGE_UUID.bytes,
+        _DSC_UUID.bytes,
+        0,
+        4,
+        6,
+    )
+    return _CreateChunk(0x6004, header + b"sub\x00" + b"dumped" + b"end")
+
+
+def _CreateStateDumpChunk(
+    proc_id_lower=2, library=b"location", decoder=b"CLClientAuthorizationStatus"
+):
+    """Creates a StateDump chunk.
+
+    Args:
+      proc_id_lower (Optional[int]): lower part of the process identifier.
+      library (Optional[bytes]): name of the decoder library.
+      decoder (Optional[bytes]): name of the decoder type.
+
+    Returns:
+      bytes: chunk.
+    """
+    header = struct.pack(
+        "<QIBBHQQ16sII64s64s64s",
+        1,
+        proc_id_lower,
+        0,
+        0,
+        0,
+        300,
+        0,
+        _IMAGE_UUID.bytes,
+        3,
+        4,
+        library,
+        decoder,
+        b"State",
+    )
+    return _CreateChunk(0x6003, header + struct.pack("<I", 2) + b"end")
+
+
+def _WriteFile(path, data):
+    """Writes a file, creating its parent directories.
+
+    Args:
+      path (str): path of the file.
+      data (bytes): file data.
+    """
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as file_object:
+        file_object.write(data)
+
+
+def _WriteSupportFiles(strings_path, timesync_path):
+    """Writes the uuidtext, shared-cache strings and timesync files.
+
+    Args:
+      strings_path (str): path of the directory with the uuidtext and dsc files.
+      timesync_path (str): path of the directory with the timesync files.
+    """
+    for identifier, image_path in (
+        (_MAIN_UUID, b"/bin/main"),
+        (_LIBRARY_UUID, b"/lib/library"),
+    ):
+        name = identifier.hex.upper()
+        _WriteFile(
+            os.path.join(strings_path, name[:2], name[2:]),
+            _CreateUUIDTextFile(image_path),
+        )
+
+    _WriteFile(
+        os.path.join(strings_path, "dsc", _DSC_UUID.hex.upper()), _CreateDSCFile()
+    )
+    # A file without the .timesync extension is not read.
+    _WriteFile(os.path.join(timesync_path, "ignored.txt"), _CreateTimesyncBootRecord())
+    _WriteFile(
+        os.path.join(timesync_path, _TIMESYNC_FILENAME),
+        b"".join(
+            [
+                _CreateTimesyncBootRecord(boot_identifier=_IMAGE_UUID),
+                _CreateTimesyncBootRecord(),
+                _CreateTimesyncSyncRecord(1000, 6000000),
+                _CreateTimesyncSyncRecord(1150, 7000000),
+                # Records of another boot are ignored.
+                _CreateTimesyncBootRecord(boot_identifier=_MAIN_UUID),
+                _CreateTimesyncSyncRecord(1160, 8000000),
+            ]
+        ),
+    )
+
+
+class TraceV3LogEntriesTest(test_lib.BaseTestCase):
+    """Tests reading log entries from a synthetic log archive."""
+
+    # pylint: disable=protected-access
+
+    def _ReadLogEntries(
+        self,
+        chunks,
+        debug=False,
+        error_on_warning=True,
+        header_chunk=None,
+        layout="logarchive",
+        test_class=unified_logging.TraceV3File,
+    ):
+        """Reads the log entries of a tracev3 file in a temporary directory.
+
+        Args:
+          chunks (list[bytes]): chunks that follow the header chunk.
+          debug (Optional[bool]): True if debug information should be written.
+          error_on_warning (Optional[bool]): True if warnings are errors.
+          header_chunk (Optional[bytes]): header chunk, where None represents the
+              default header chunk.
+          layout (Optional[str]): directory layout: "logarchive", "no_timesync",
+              "diagnostics" or "bare".
+          test_class (Optional[type]): tracev3 file class.
+
+        Returns:
+          tuple[list[LogEntry], str]: log entries and debug output.
+        """
+        output_writer = test_lib.TestOutputWriter()
+        test_file = test_class(
+            debug=debug,
+            error_on_warning=error_on_warning,
+            file_system_helper=test_lib.TestFileSystemHelper(),
+            output_writer=output_writer,
+        )
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
+            if layout in ("logarchive", "no_timesync"):
+                base_path = os.path.join(temp_directory, "test.logarchive")
+                path = os.path.join(base_path, "Persist", "1.tracev3")
+                timesync_path = os.path.join(base_path, "timesync")
+                _WriteSupportFiles(base_path, timesync_path)
+                if layout == "no_timesync":
+                    # Only a file without the .timesync extension remains.
+                    os.remove(os.path.join(timesync_path, _TIMESYNC_FILENAME))
+
+            elif layout == "diagnostics":
+                base_path = os.path.join(temp_directory, "db")
+                path = os.path.join(base_path, "diagnostics", "Persist", "1.tracev3")
+                _WriteSupportFiles(
+                    os.path.join(base_path, "uuidtext"),
+                    os.path.join(base_path, "diagnostics", "timesync"),
+                )
+
+            else:
+                path = os.path.join(temp_directory, "a", "b", "c", "1.tracev3")
+
+            header_chunk = header_chunk or _CreateHeaderChunk()
+            _WriteFile(path, header_chunk + b"".join(chunks))
+
+            test_file.Open(path)
+            try:
+                log_entries = list(test_file.ReadLogEntries())
+            finally:
+                test_file.Close()
+
+        return log_entries, "".join(output_writer.output)
+
+    def _CreateLogChunks(self):
+        """Creates chunks with firehose tracepoints of various kinds.
+
+        Returns:
+          list[bytes]: chunks.
+        """
+        private_data = b"secret\x00\x00"
+
+        # Strings in the uuidtext file of the main image, with current activity,
+        # private data range, sub system, TTL and private values.
+        private_log = _CreateTracepoint(
+            0x04,
+            0x01,
+            0x0001 | 0x0002 | 0x0100 | 0x0200 | 0x0400,
+            struct.pack("<Q", 11)
+            + struct.pack("<HHIHB", 4096 - len(private_data), 8, 0x100, 7, 14)
+            + struct.pack("<BB", 0, 2)
+            + _CreateDataItem(0x00, struct.pack("<i", 5))
+            + _CreateRangeDataItem(0x21, 0, 7),
+            string_reference=_STRINGS_OFFSET,
+        )
+        # Strings in the shared-cache strings file, with a precision, a missing
+        # private value and binary data.
+        shared_log = _CreateTracepoint(
+            0x04,
+            0x00,
+            0x0004,
+            _CreateLogData(
+                data_items=[
+                    _CreateDataItem(0x10, struct.pack("<I", 3)),
+                    _CreateDataItem(0x01, b""),
+                    _CreateRangeDataItem(0x32, 0, 3),
+                ],
+                values_data=b"bin",
+            ),
+            string_reference=_STRINGS_OFFSET,
+        )
+        # Dynamic strings with an oversize data reference.
+        oversize_log = _CreateTracepoint(
+            0x04,
+            0x02,
+            0x000C | 0x0800,
+            struct.pack("<IHBBB", 0x100, 0, 5, 0, 0),
+            string_reference=0x80000000 | 0x100010,
+        )
+        # Strings by load address with a backtrace.
+        backtrace_data = struct.pack(
+            "<HBBBB16sIIBB", 0, 0, 1, 2, 0, _IMAGE_UUID.bytes, 0x11, 0x22, 0, 0xFF
+        )
+        backtrace_log = _CreateTracepoint(
+            0x04,
+            0x10,
+            0x0008 | 0x1000,
+            struct.pack("<IHBB", 0x2100, 0, 0, 0) + backtrace_data,
+        )
+        # Strings by uuidtext file identifier.
+        identifier_log = _CreateTracepoint(
+            0x04,
+            0x11,
+            0x000A,
+            _CreateLogData(fields=_LIBRARY_UUID.bytes),
+        )
+        activity = _CreateTracepoint(
+            0x02,
+            0x01,
+            0x0001 | 0x0002 | 0x0200,
+            struct.pack("<QQQI", 11, 12, (1 << 63) | 13, 0x100) + b"\x00\x00",
+        )
+        signpost = _CreateTracepoint(
+            0x06,
+            0x81,
+            0x0002 | 0x8000,
+            struct.pack("<IQIBB", 0x100, 77, _NAME_OFFSET, 0, 0),
+        )
+        unnamed_signpost = _CreateTracepoint(
+            0x06,
+            0x42,
+            0x0002,
+            struct.pack("<IQBB", 0x100, 78, 0, 0),
+        )
+        trace = _CreateTracepoint(
+            0x03,
+            0x00,
+            0x0002,
+            struct.pack("<IiIBBB", 0x100, 42, 0x61, 4, 4, 2),
+            string_reference=_STRINGS_OFFSET,
+        )
+        empty_trace = _CreateTracepoint(
+            0x03, 0x00, 0x0002, struct.pack("<IB", 0x100, 0)
+        )
+        unused = _CreateTracepoint(0x00, 0x00, 0, b"")
+        loss = _CreateTracepoint(0x07, 0x00, 0, struct.pack("<QQQ", 500, 1200, 3))
+
+        return [
+            _CreateCatalogChunk(),
+            _CreateChunkSetChunk(
+                [
+                    _CreateOversizeChunk(),
+                    _CreateFirehoseChunk([private_log], private_data=private_data),
+                    _CreateFirehoseChunk(
+                        [
+                            unused,
+                            shared_log,
+                            oversize_log,
+                            backtrace_log,
+                            identifier_log,
+                            activity,
+                            signpost,
+                            unnamed_signpost,
+                            trace,
+                            empty_trace,
+                            loss,
+                        ]
+                    ),
+                    _CreateChunk(0x9999, b"other"),
+                ],
+                compressed=True,
+            ),
+            _CreateChunkSetChunk([_CreateStateDumpChunk(), _CreateSimpleDumpChunk()]),
+        ]
+
+    def testReadLogEntries(self):
+        """Tests the ReadLogEntries function."""
+        log_entries, output = self._ReadLogEntries(self._CreateLogChunks(), debug=True)
+
+        self.assertEqual(
+            [log_entry.event_type for log_entry in log_entries],
+            [
+                "timesyncEvent",
+                "timesyncEvent",
+                "timesyncEvent",
+                "logEvent",
+                "logEvent",
+                "logEvent",
+                "logEvent",
+                "logEvent",
+                "activityCreateEvent",
+                "signpostEvent",
+                "signpostEvent",
+                "traceEvent",
+                "traceEvent",
+                "lossEvent",
+                "stateEvent",
+                "logEvent",
+            ],
+        )
+        self.assertEqual(
+            log_entries[0].event_message,
+            f"=== system boot: {str(_BOOT_IDENTIFIER).upper():s}",
+        )
+        self.assertEqual(log_entries[0].timestamp, 5000000)
+        self.assertEqual(log_entries[1].mach_timestamp, 1000)
+        self.assertEqual(log_entries[2].timestamp, 7000000)
+
+        private_log = log_entries[3]
+        self.assertEqual(private_log.event_message, "value 5 and secret")
+        self.assertEqual(private_log.activity_identifier, 11)
+        self.assertEqual(private_log.category, "category")
+        self.assertEqual(private_log.sub_system, "subsystem")
+        self.assertEqual(private_log.message_type, "Info")
+        self.assertEqual(private_log.process_identifier, 321)
+        self.assertEqual(private_log.process_image_path, "/bin/main")
+        self.assertEqual(private_log.process_image_identifier, _MAIN_UUID)
+        self.assertEqual(private_log.sender_image_path, "/bin/main")
+        self.assertEqual(private_log.ttl, 14)
+        # The continuous time is 1100, after the first sync record.
+        self.assertEqual(private_log.mach_timestamp, 1100)
+        self.assertEqual(private_log.timestamp, 6000100)
+
+        shared_log = log_entries[4]
+        self.assertEqual(shared_log.format_string, "value %d and %s")
+        self.assertEqual(shared_log.sender_image_path, "/dsc/image")
+        self.assertEqual(shared_log.sender_image_identifier, _IMAGE_UUID)
+
+        oversize_log = log_entries[5]
+        self.assertEqual(oversize_log.event_message, "big")
+
+        backtrace_log = log_entries[6]
+        self.assertEqual(backtrace_log.event_message, "plain")
+        self.assertEqual(backtrace_log.sender_image_path, "/lib/library")
+        self.assertEqual(backtrace_log.sender_program_counter, 0x100)
+        self.assertEqual(
+            [
+                (frame.image_identifier, frame.image_offset)
+                for frame in backtrace_log.backtrace_frames
+            ],
+            [(_IMAGE_UUID, 0x11), (uuid.UUID(int=0), 0x22)],
+        )
+
+        self.assertEqual(log_entries[7].sender_image_path, "/lib/library")
+        self.assertEqual(log_entries[7].message_type, "Fault")
+
+        activity = log_entries[8]
+        self.assertEqual(activity.activity_identifier, 13)
+        self.assertEqual(activity.creator_activity_identifier, 11)
+        self.assertEqual(activity.parent_activity_identifier, 12)
+
+        signpost = log_entries[9]
+        self.assertEqual(signpost.signpost_identifier, 77)
+        self.assertEqual(signpost.signpost_name, "name")
+        self.assertEqual(signpost.signpost_scope, "process")
+        self.assertEqual(signpost.signpost_type, "begin")
+        self.assertIsNone(log_entries[10].signpost_name)
+        self.assertEqual(log_entries[10].signpost_scope, "thread")
+
+        self.assertEqual(log_entries[11].event_message, "value 42 and a")
+
+        loss = log_entries[13]
+        self.assertEqual(loss.loss_count, 3)
+        self.assertEqual(loss.loss_start_mach_timestamp, 500)
+        self.assertEqual(loss.loss_start_timestamp, 5000500)
+        self.assertEqual(loss.loss_end_timestamp, 7000050)
+        self.assertEqual(
+            loss.event_message,
+            "lost >=3 unreliable messages from 500-1200 (Mach continuous exact "
+            "start-approx. end)",
+        )
+
+        state_dump = log_entries[14]
+        self.assertEqual(state_dump.event_message.split("\n")[0], "State")
+        self.assertEqual(state_dump.process_identifier, 321)
+
+        simple_dump = log_entries[15]
+        self.assertEqual(simple_dump.event_message, "dumped")
+        self.assertEqual(simple_dump.sub_system, "sub")
+        self.assertEqual(simple_dump.message_type, "Error")
+        self.assertEqual(simple_dump.thread_identifier, 88)
+        self.assertEqual(simple_dump.sender_program_counter, 0x40)
+
+        self.assertIn("Identifier: 7, Sub system: subsystem", output)
+        self.assertIn("Catalog sub chunks data", output)
+        self.assertIn("Private data", output)
+        self.assertIn("Trailing Oversize chunk data", output)
+        self.assertIn("Trailing StateDump chunk data", output)
+        self.assertIn("Trailing SimpleDump chunk data", output)
+
+    def testReadLogEntriesWithOtherLayouts(self):
+        """Tests the ReadLogEntries function with other directory layouts."""
+        log_entries, _ = self._ReadLogEntries(
+            self._CreateLogChunks(), layout="diagnostics"
+        )
+        self.assertEqual(log_entries[3].event_message, "value 5 and secret")
+        self.assertEqual(log_entries[3].timestamp, 6000100)
+
+        # Without timesync files the header values are used.
+        log_entries, _ = self._ReadLogEntries(
+            self._CreateLogChunks(), layout="no_timesync"
+        )
+        self.assertEqual(log_entries[0].event_type, "logEvent")
+        self.assertEqual(log_entries[0].timestamp, 2000000000 + 1100)
+        self.assertEqual(log_entries[0].event_message, "value 5 and secret")
+
+        # Without uuidtext files there are also no strings.
+        log_entries, _ = self._ReadLogEntries(self._CreateLogChunks(), layout="bare")
+        self.assertEqual(log_entries[0].event_type, "logEvent")
+        self.assertEqual(log_entries[0].timestamp, 2000000000 + 1100)
+        self.assertIsNone(log_entries[0].process_image_path)
+        self.assertEqual(log_entries[0].event_message, "")
+
+    def testReadLogEntriesWithSmallCaches(self):
+        """Tests the ReadLogEntries function when cached values are removed."""
+
+        class TestTraceV3File(unified_logging.TraceV3File):
+            """Tracev3 file with small caches."""
+
+            _MAXIMUM_CACHED_FILES = 1
+            _MAXIMUM_CACHED_IMAGE_VALUES = 1
+
+        tracepoints = [
+            _CreateTracepoint(0x04, 0, flags, _CreateLogData(fields=fields))
+            for flags, fields in (
+                (0x0004, b""),
+                (0x000C, struct.pack("<H", 0)),
+                (0x0002, b""),
+                (0x000A, _LIBRARY_UUID.bytes),
+                (0x000A, _MAIN_UUID.bytes),
+                (0x000A, _IMAGE_UUID.bytes),
+                (0x000A, _LIBRARY_UUID.bytes),
+            )
+        ]
+        chunks = [
+            _CreateCatalogChunk(),
+            _CreateChunkSetChunk([_CreateFirehoseChunk(tracepoints)]),
+        ]
+        log_entries, _ = self._ReadLogEntries(chunks, test_class=TestTraceV3File)
+
+        self.assertEqual(
+            [log_entry.event_message for log_entry in log_entries[3:]],
+            # The uuidtext file of the sixth tracepoint does not exist.
+            ["plain", "plain", "plain", "plain", "plain", "", "plain"],
+        )
+
+    def testReadLogEntriesWithUnresolvedStrings(self):
+        """Tests the ReadLogEntries function with strings that are not found."""
+        tracepoints = [
+            # No UUID entry covers the load address.
+            _CreateTracepoint(
+                0x04,
+                0,
+                0x0008,
+                _CreateLogData(fields=struct.pack("<H", 1), load_address=0x2000),
+            ),
+            # The string reference is out of bounds of the uuidtext file.
+            _CreateTracepoint(
+                0x04, 0, 0x0002, _CreateLogData(), string_reference=0x9000
+            ),
+            # The large offset does not match the large shared-cache data.
+            _CreateTracepoint(
+                0x04,
+                0,
+                0x000C | 0x0020,
+                _CreateLogData(fields=struct.pack("<HH", 3, 4)),
+            ),
+            # The large offset matches the large shared-cache data.
+            _CreateTracepoint(
+                0x04,
+                0,
+                0x000C | 0x0020,
+                _CreateLogData(fields=struct.pack("<HH", 2, 4)),
+                string_reference=_PLAIN_OFFSET + 1,
+            ),
+            # Only a large offset.
+            _CreateTracepoint(
+                0x04,
+                0,
+                0x0002 | 0x0020,
+                _CreateLogData(fields=struct.pack("<H", 1)),
+            ),
+        ]
+        chunks = [
+            _CreateCatalogChunk(),
+            _CreateChunkSetChunk([_CreateFirehoseChunk(tracepoints)]),
+        ]
+        log_entries, output = self._ReadLogEntries(chunks, debug=True)
+        log_entries = log_entries[3:]
+
+        self.assertEqual(
+            log_entries[0].event_message,
+            "<compose failure [missing precomposed log]>",
+        )
+        self.assertIsNone(log_entries[0].format_string)
+        self.assertEqual(log_entries[1].event_message, "")
+        self.assertEqual(log_entries[2].sender_image_path, "")
+        self.assertEqual(log_entries[2].sender_image_identifier, _DSC_UUID)
+        self.assertEqual(log_entries[2].sender_program_counter, (3 << 32) | 0x100)
+        self.assertEqual(log_entries[3].sender_program_counter, (4 << 31) | 0x100)
+        # The string is out of bounds, so the large offset becomes the text offset.
+        self.assertEqual(log_entries[4].sender_program_counter, 0x100)
+        self.assertIn("Large offset data mismatch", output)
+
+    def testReadLogEntriesWithMissingProcessInformation(self):
+        """Tests the ReadLogEntries function with unknown processes."""
+        tracepoint = _CreateTracepoint(0x04, 0, 0x0002, _CreateLogData())
+        chunks = [
+            _CreateCatalogChunk(),
+            _CreateChunkSetChunk([_CreateFirehoseChunk([tracepoint], proc_id_lower=3)]),
+        ]
+        with self.assertRaisesRegex(errors.ParseError, "entry: 1@3"):
+            self._ReadLogEntries(chunks)
+
+        chunks = [
+            _CreateCatalogChunk(),
+            _CreateChunkSetChunk(
+                [
+                    _CreateStateDumpChunk(proc_id_lower=3, decoder=b"bogus"),
+                    _CreateSimpleDumpChunk(proc_id_lower=3),
+                ]
+            ),
+        ]
+        with self.assertRaisesRegex(errors.ParseError, "entry: 1@3"):
+            self._ReadLogEntries(chunks)
+
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            log_entries, _ = self._ReadLogEntries(chunks, error_on_warning=False)
+
+        self.assertEqual(output.getvalue().count("[WARNING]"), 2)
+        self.assertEqual(
+            log_entries[3].event_message,
+            "State\n<decode: unsupported decoder: location:bogus>",
+        )
+        self.assertEqual(log_entries[3].process_identifier, 0)
+        self.assertEqual(log_entries[4].process_identifier, 0)
+
+    def testReadLogEntriesWithInvalidData(self):
+        """Tests the ReadLogEntries function with invalid data."""
+        log_data = _CreateLogData()
+        for tracepoint, error_message in (
+            (_CreateTracepoint(0x05, 0, 0, b""), "record type: 0x05"),
+            (_CreateTracepoint(0x02, 0x02, 0, b""), "log type: 0x02"),
+            (_CreateTracepoint(0x03, 0x01, 0, b""), "log type: 0x01"),
+            (_CreateTracepoint(0x04, 0x03, 0, b""), "log type: 0x03"),
+            (_CreateTracepoint(0x06, 0x00, 0, b""), "log type: 0x00"),
+            (_CreateTracepoint(0x07, 0x01, 0, b""), "log type: 0x01"),
+            (_CreateTracepoint(0x02, 0x01, 0x8000, b""), "flags: 0x8000"),
+            (_CreateTracepoint(0x03, 0x00, 0x0004, b""), "flags: 0x0004"),
+            (_CreateTracepoint(0x04, 0x00, 0x8000, b""), "flags: 0x8000"),
+            (_CreateTracepoint(0x06, 0x40, 0x1000, b""), "flags: 0x1000"),
+            (_CreateTracepoint(0x07, 0x00, 0x0001, b""), "flags: 0x0001"),
+            (
+                _CreateTracepoint(0x04, 0, 0, log_data),
+                "strings file type: 0x0000",
+            ),
+            (
+                _CreateTracepoint(0x03, 0, 0x0002, struct.pack("<IBBB", 0, 0, 3, 1)),
+                "value size: 3",
+            ),
+        ):
+            chunks = [
+                _CreateCatalogChunk(),
+                _CreateChunkSetChunk([_CreateFirehoseChunk([tracepoint])]),
+            ]
+            with self.assertRaisesRegex(errors.ParseError, error_message):
+                self._ReadLogEntries(chunks)
+
+        tracepoint = _CreateTracepoint(
+            0x04,
+            0,
+            0x0002,
+            _CreateLogData(data_items=[_CreateDataItem(0x99, b"")]),
+        )
+        chunks = [
+            _CreateCatalogChunk(),
+            _CreateChunkSetChunk([_CreateFirehoseChunk([tracepoint])]),
+        ]
+        with self.assertRaisesRegex(errors.ParseError, "value type: 0x99"):
+            self._ReadLogEntries(chunks, debug=True)
+
+        for chunks, error_message in (
+            ([_CreateCatalogChunk(process_entries=2)], "proc_id: 1@2 already set"),
+            ([_CreateChunk(0x1234, b"")], "chunk tag: 0x1234"),
+            (
+                [_CreateChunkSetChunk([], marker=b"bv4x")],
+                "end of LZ4 block marker",
+            ),
+            (
+                [_CreateChunk(0x600D, struct.pack("<4sII", b"bv4x", 0, 0))],
+                "start of LZ4 block marker",
+            ),
+        ):
+            with self.assertRaisesRegex(errors.ParseError, error_message):
+                self._ReadLogEntries(chunks)
+
+    def testReadHeaderChunkWithUnsupportedFlags(self):
+        """Tests the _ReadHeaderChunk function with unsupported flags."""
+        test_file = unified_logging.TraceV3File()
+        file_object = io.BytesIO(_CreateHeaderChunk(flags=2))
+
+        with self.assertRaisesRegex(errors.ParseError, "flags: 0x0002"):
+            test_file._ReadHeaderChunk(file_object, 16)
+
+    def testMissingFilePaths(self):
+        """Tests the file open functions without paths."""
+        test_file = unified_logging.TraceV3File()
+
+        self.assertIsNone(test_file._OpenDSCFile("00"))
+        self.assertIsNone(test_file._OpenTimesyncDatabaseFile("1.timesync"))
+        self.assertIsNone(test_file._OpenUUIDTextFile("0000"))
+
+        with tempfile.TemporaryDirectory() as temp_directory:
+            test_file = unified_logging.TraceV3File(
+                file_system_helper=test_lib.TestFileSystemHelper()
+            )
+            test_file._timesync_path = temp_directory
+            test_file._uuidtext_path = temp_directory
+
+            self.assertIsNone(test_file._OpenDSCFile("00"))
+            self.assertIsNone(test_file._OpenTimesyncDatabaseFile("1.timesync"))
+            self.assertIsNone(test_file._OpenUUIDTextFile("0000"))
+
+    def testReadLogEntriesWithoutCatalog(self):
+        """Tests the ReadLogEntries function without a catalog chunk."""
+        tracepoint = _CreateTracepoint(
+            0x04, 0, 0x000A, _CreateLogData(fields=_LIBRARY_UUID.bytes)
+        )
+        chunks = [_CreateChunkSetChunk([_CreateFirehoseChunk([tracepoint])])]
+
+        log_entries, _ = self._ReadLogEntries(chunks)
+
+        self.assertEqual(len(log_entries), 4)
+        self.assertEqual(log_entries[3].event_message, "plain")
+        self.assertEqual(log_entries[3].process_identifier, 0)
+        self.assertIsNone(log_entries[3].process_image_path)
+
+    def testReadLogEntriesWithMissingOversizeData(self):
+        """Tests dynamic strings with a missing oversize data reference."""
+        tracepoints = [
+            _CreateTracepoint(
+                0x04,
+                0,
+                0x0002 | 0x0800,
+                struct.pack("<IBBB", 0x100, 9, 0, 0),
+                string_reference=0x80000000 | _PLAIN_OFFSET,
+            ),
+            _CreateTracepoint(
+                0x06,
+                0x81,
+                0x0002 | 0x8000,
+                struct.pack("<IQIBB", 0x100, 1, 0x80000000 | _NAME_OFFSET, 0, 0),
+            ),
+        ]
+        chunks = [
+            _CreateCatalogChunk(),
+            _CreateChunkSetChunk([_CreateFirehoseChunk(tracepoints)]),
+        ]
+
+        log_entries, _ = self._ReadLogEntries(chunks)
+
+        self.assertEqual(log_entries[3].format_string, "%s")
+        self.assertEqual(log_entries[3].event_message, "<decode: missing data>")
+        self.assertEqual(log_entries[4].signpost_name, "%s")
+
+    def testReadLogEntriesWithUnalignedHeaderChunk(self):
+        """Tests a header chunk of which the size is not a multiple of 8."""
+        header_chunk = _CreateHeaderChunk()
+        header_chunk = _CreateChunk(0x1000, header_chunk[16:] + bytes(4))
+        tracepoint = _CreateTracepoint(0x04, 0, 0x0002, _CreateLogData())
+        chunks = [
+            _CreateCatalogChunk(),
+            _CreateChunkSetChunk([_CreateFirehoseChunk([tracepoint])]),
+        ]
+
+        log_entries, _ = self._ReadLogEntries(chunks, header_chunk=header_chunk)
+
+        self.assertEqual(log_entries[3].event_message, "plain")
+
+    def testReadLogEntriesWithTrailingFirehoseData(self):
+        """Tests debug output of trailing firehose chunk data."""
+        tracepoint = _CreateTracepoint(0x04, 0, 0x0002, _CreateLogData())
+        firehose_chunk = _CreateFirehoseChunk([tracepoint])
+        # The chunk data is larger than the public data size.
+        firehose_chunk = _CreateChunk(0x6001, firehose_chunk[16:] + b"trailing")
+        chunks = [_CreateCatalogChunk(), _CreateChunkSetChunk([firehose_chunk])]
+
+        _, output = self._ReadLogEntries(chunks, debug=True)
+
+        self.assertIn("Trailing firehose chunk data", output)
+
+    def testGetDSCFileWithSmallCache(self):
+        """Tests the _GetDSCFile function when a cached file is removed."""
+
+        class TestTraceV3File(unified_logging.TraceV3File):
+            """Tracev3 file with a small cache."""
+
+            _MAXIMUM_CACHED_FILES = 1
+
+        test_file = TestTraceV3File(file_system_helper=test_lib.TestFileSystemHelper())
+
+        with tempfile.TemporaryDirectory() as temp_directory:
+            for name in ("01", "02"):
+                _WriteFile(os.path.join(temp_directory, "dsc", name), _CreateDSCFile())
+
+            test_file._uuidtext_path = temp_directory
+            first_dsc_file = test_file._GetDSCFile("01")
+            second_dsc_file = test_file._GetDSCFile("02")
+
+            self.assertEqual(list(test_file._cached_dsc_files), ["02"])
+            with self.assertRaisesRegex(OSError, "not opened"):
+                first_dsc_file.Close()
+
+            second_dsc_file.Close()
+
+
+class TraceV3FileFormatTest(test_lib.BaseTestCase):
+    """Tests for the tracev3 file formatting and helper functions."""
+
+    # pylint: disable=protected-access
+
+    def testFormatArrays(self):
+        """Tests the array formatting functions."""
+        test_file = unified_logging.TraceV3File()
+
+        self.assertEqual(
+            test_file._FormatArrayOfStrings(["a", "b"]), "\t[000] a\n\t[001] b\n"
+        )
+        entry = test_file._GetDataTypeMap(
+            "tracev3_catalog_sub_system_entry"
+        ).CreateStructureValues(identifier=1, sub_system_offset=2, category_offset=3)
+        self.assertEqual(
+            test_file._FormatArrayOfCatalogSubSystemEntries([entry]),
+            "\tidentifier: 1, sub_system_offset: 2, category_offset: 3\n",
+        )
+        entry = test_file._GetDataTypeMap(
+            "tracev3_catalog_uuid_entry"
+        ).CreateStructureValues(
+            load_address_upper=1,
+            load_address_lower=2,
+            size=3,
+            unknown1=4,
+            uuid_index=5,
+        )
+        self.assertEqual(
+            test_file._FormatArrayOfCatalogUUIDEntries([entry]),
+            "\tload address: 0x000100000002, size: 3, UUID index: 5, unknown1: 0x4\n",
+        )
+        self.assertEqual(
+            test_file._FormatArrayOfUUIDS([_MAIN_UUID]), f"\t[000] {_MAIN_UUID!s}\n"
+        )
+
+    def testFormatValues(self):
+        """Tests the value formatting functions."""
+        test_file = unified_logging.TraceV3File()
+
+        for function, value, expected_string in (
+            (test_file._FormatChunkTag, 0x6001, "0x00006001 (Firehose)"),
+            (test_file._FormatChunkTag, 1, "0x00000001"),
+            (test_file._FormatFirehoseStreamType, 0, "0x00 (persist)"),
+            (test_file._FormatFirehoseStreamType, 3, "0x03"),
+            (test_file._FormatFirehoseTracepointLogType, 0x10, "0x10 (Error)"),
+            (test_file._FormatFirehoseTracepointLogType, 5, "0x05"),
+            (test_file._FormatFirehoseTracepointRecordType, 4, "0x04 (Log)"),
+            (test_file._FormatFirehoseTracepointRecordType, 5, "0x05"),
+        ):
+            self.assertEqual(function(value), expected_string)
+
+        data_range = test_file._GetDataTypeMap(
+            "tracev3_firehose_tracepoint_data_range"
+        ).CreateStructureValues(offset=16, size=8)
+        self.assertEqual(
+            test_file._FormatDataRange(data_range), "offset: 0x0010, size: 8"
+        )
+        self.assertEqual(
+            test_file._FormatHeaderFlags(3),
+            ("0x0003\n\t(64bits)\n\t(is_boot)\n\n", False),
+        )
+
+    def testFormatFirehoseTracepointFlags(self):
+        """Tests the _FormatFirehoseTracepointFlags function."""
+        test_file = unified_logging.TraceV3File()
+
+        formatted_flags, _ = test_file._FormatFirehoseTracepointFlags(0x9F31)
+        for flag in (
+            0x0001,
+            0x0010,
+            0x0020,
+            0x0100,
+            0x0200,
+            0x0400,
+            0x0800,
+            0x1000,
+            0x8000,
+        ):
+            self.assertIn(f"(0x{flag:04x})", formatted_flags)
+
+        for strings_file_type, expected_string in (
+            (0x0002, "uuidtext file by proc_id"),
+            (0x0004, "DSC file (0x0004)"),
+            (0x0008, "uuidtext file by reference"),
+            (0x000A, "uuidtext file by identifier"),
+            (0x000C, "DSC file (0x000c)"),
+        ):
+            formatted_flags, _ = test_file._FormatFirehoseTracepointFlags(
+                strings_file_type
+            )
+            self.assertIn(expected_string, formatted_flags)
+
+    def testGetImageValuesWithoutStringsFileIdentifier(self):
+        """Tests the _GetImageValues function without a strings file identifier."""
+        test_file = unified_logging.TraceV3File()
+
+        firehose_tracepoint = test_file._GetDataTypeMap(
+            "tracev3_firehose_tracepoint"
+        ).CreateStructureValues(flags=0x000A)
+        tracepoint_data_object = test_file._GetDataTypeMap(
+            "tracev3_firehose_tracepoint_log"
+        ).CreateStructureValues(uuidtext_file_identifier=None)
+
+        with self.assertRaisesRegex(errors.ParseError, "strings file identifier"):
+            test_file._GetImageValues(
+                None, firehose_tracepoint, tracepoint_data_object, 0, False
+            )
+
+    def testDecodeValue(self):
+        """Tests the _DecodeValue function."""
+        test_file = unified_logging.TraceV3File()
+        string_formatter = unified_logging.StringFormatter()
+        string_formatter.ParseFormatString("%{bogus}d %{public}y")
+
+        self.assertEqual(
+            test_file._DecodeValue(None, 0, b""),
+            "<decode: missing string formatter>",
+        )
+        self.assertEqual(
+            test_file._DecodeValue(string_formatter, 5, b""),
+            "<decode: missing decoder>",
+        )
+        self.assertEqual(
+            test_file._DecodeValue(string_formatter, 0, b""),
+            "<decode: unsupported decoder: bogus>",
+        )
+
+
+class UnifiedLoggingFileErrorTest(test_lib.BaseTestCase):
+    """Tests for the dsc, timesync and uuidtext files."""
+
+    # pylint: disable=protected-access
+
+    def testDSCFile(self):
+        """Tests reading a dsc file and retrieving image values."""
+        output_writer = test_lib.TestOutputWriter()
+        test_file = unified_logging.DSCFile(debug=True, output_writer=output_writer)
+        test_file._file_object = io.BytesIO(_CreateDSCFile())
+        test_file.ReadFileObject(test_file._file_object)
+
+        image_values = test_file.GetImageValues(_PLAIN_OFFSET, False)
+        self.assertEqual(image_values.string, "plain")
+        self.assertEqual(image_values.path, "/dsc/image")
+
+        image_values = test_file.GetImageValues(0x100001, True)
+        self.assertEqual(image_values.string, "%s")
+
+        self.assertIsNone(test_file.GetImageValues(1, False))
+        self.assertIsNone(test_file.GetImageValues(0x900000, False))
+        self.assertRegex("".join(output_writer.output), "Image path\t+: /dsc/image")
+
+    def testDSCFileWithUnsupportedValues(self):
+        """Tests reading a dsc file with unsupported values."""
+        test_file = unified_logging.DSCFile()
+
+        for data, error_message in (
+            (_CreateDSCFile(signature=b"hcsx"), "file header.*hcsx"),
+            (_CreateDSCFile(major_version=3), "format version: 3.0"),
+        ):
+            with self.assertRaisesRegex(errors.ParseError, error_message):
+                test_file._ReadFileHeader(io.BytesIO(data))
+
+        for function in (
+            test_file._ReadRangeDescriptors,
+            test_file._ReadUUIDDescriptors,
+        ):
+            with self.assertRaisesRegex(errors.ParseError, "format version: 3"):
+                list(function(io.BytesIO(), 0, 3, 1))
+
+    def testTimesyncDatabaseFile(self):
+        """Tests reading records of a timesync database file."""
+        output_writer = test_lib.TestOutputWriter()
+        test_file = unified_logging.TimesyncDatabaseFile(
+            debug=True, output_writer=output_writer
+        )
+        data = _CreateTimesyncBootRecord() + _CreateTimesyncSyncRecord(1, 2)
+        test_file._file_size = len(data)
+        test_file._file_object = io.BytesIO(data)
+
+        records = list(test_file.ReadRecords())
+
+        self.assertEqual([record.record_size for record in records], [48, 32])
+        self.assertIn("1970-01-01 00:00:00.005000000", "".join(output_writer.output))
+
+        with self.assertRaisesRegex(errors.ParseError, "signature: b'no'"):
+            test_file._ReadRecord(io.BytesIO(b"no"), 0)
+
+    def testUUIDTextFile(self):
+        """Tests reading an uuidtext file."""
+        output_writer = test_lib.TestOutputWriter()
+        test_file = unified_logging.UUIDTextFile(
+            debug=True, output_writer=output_writer
+        )
+        test_file._file_object = io.BytesIO(_CreateUUIDTextFile(b"/bin/main"))
+        test_file.ReadFileObject(test_file._file_object)
+
+        self.assertEqual(test_file.GetImagePath(), "/bin/main")
+        self.assertEqual(test_file.GetString(_PLAIN_OFFSET), "plain")
+        self.assertIsNone(test_file.GetString(1))
+        self.assertIsNone(test_file.GetString(0x9000))
+        self.assertRegex("".join(output_writer.output), "Format string\t+: plain")
+
+        data = _CreateUUIDTextFile(b"/bin/main", major_version=3)
+        with self.assertRaisesRegex(errors.ParseError, "format version: 3.1"):
+            test_file._ReadFileHeader(io.BytesIO(data))
+
+    def testDSCFileWithUnsupportedSignature(self):
+        """Tests the _ReadFileHeader function with an unsupported signature."""
+
+        class TestDSCFile(unified_logging.DSCFile):
+            """dsc file with a header definition without a signature value."""
+
+            _FABRIC = dtfabric_fabric.DataTypeFabric(yaml_definition=b"""\
+name: byte
+type: integer
+attributes:
+  size: 1
+  units: bytes
+---
+name: dsc_file_header
+type: structure
+members:
+- name: signature
+  type: stream
+  element_data_type: byte
+  number_of_elements: 4
+""")
+
+        with self.assertRaisesRegex(errors.ParseError, "Unsupported signature"):
+            TestDSCFile()._ReadFileHeader(io.BytesIO(b"hcsx"))
+
+
+class UnifiedLoggingValuesTest(test_lib.BaseTestCase):
+    """Tests for the Unified Logging value classes and decoders."""
+
+    # pylint: disable=protected-access
+
+    def testImageValuesGetStringFormatter(self):
+        """Tests the GetStringFormatter function of image values."""
+        image_values = unified_logging.ImageValues(string="a %d")
+
+        string_formatter = image_values.GetStringFormatter()
+
+        self.assertIs(image_values.GetStringFormatter(), string_formatter)
+        self.assertEqual(string_formatter.FormatString(["1"]), "a 1")
+
+    def testStringFormatterWithMissingValues(self):
+        """Tests the StringFormatter functions with missing values."""
+        string_formatter = unified_logging.StringFormatter()
+        string_formatter.ParseFormatString("a %d")
+
+        self.assertEqual(string_formatter.FormatString([]), "a <decode: missing data>")
+        self.assertEqual(string_formatter.GetDecoderNamesByIndex(1), [])
+        self.assertIsNone(string_formatter.GetFormatStringOperator(1))
+
+    def testLogEntryLessThan(self):
+        """Tests the comparison of log entries."""
+        first_entry = unified_logging.LogEntry()
+        first_entry.timestamp = 1
+        second_entry = unified_logging.LogEntry()
+        second_entry.timestamp = 2
+
+        self.assertLess(first_entry, second_entry)
+        self.assertFalse(second_entry < first_entry)
+
+    def testDecodersWithUnsupportedSize(self):
+        """Tests the decoders with a value of an unsupported size."""
+        for decoder_name in (
+            "errno",
+            "internal:m",
+            "internal:f",
+            "in_addr",
+            "in6_addr",
+            "location:_CLClientManagerStateTrackerState",
+            "location:_CLLocationManagerStateTrackerState",
+            "location:SqliteResult",
+            "mdns:dns.counts",
+            "mdns:dnshdr",
+            "mdns:dns.idflags",
+            "mdns:protocol",
+            "mdns:nreason",
+            "mdns:rrtype",
+            "odtypes:ODError",
+            "odtypes:mbridtype",
+            "odtypes:nt_sid_t",
+            "internal:i",
+            "internal:u",
+            "sockaddr",
+            "signpost.description:begin_time",
+        ):
+            decoder = unified_logging.TraceV3File._FORMAT_STRING_DECODERS[decoder_name]
+            self.assertEqual(
+                decoder.FormatValue(b"abc"),
+                "<decode: unsupported value>",
+                decoder_name,
+            )
+
+    def testDecodersWithUndecodableString(self):
+        """Tests the string decoders with data that is not UTF-8."""
+        for decoder_name in (
+            "internal:s",
+            "location:escape_only",
+            "signpost.telemetry:string1",
+        ):
+            decoder = unified_logging.TraceV3File._FORMAT_STRING_DECODERS[decoder_name]
+            self.assertEqual(
+                decoder.FormatValue(b"\xff"),
+                "<decode: unsupported value>",
+                decoder_name,
+            )
+
+    def testDecoderVariants(self):
+        """Tests other variants of the decoders."""
+        decoder = unified_logging.OpenDirectoryMembershipDetailsFormatStringDecoder()
+        self.assertEqual(decoder.FormatValue(b""), "<decode: unsupported value>")
+        self.assertEqual(decoder.FormatValue(b"\x99"), "ERROR: unsupported type: 0x99")
+
+        decoder = unified_logging.FileModeFormatStringDecoder()
+        self.assertEqual(decoder.FormatValue(b"\xff\x81\x00\x00"), "-rwxrwxrwx")
+
+        for decoder_class, value, expected_string in (
+            (unified_logging.FloatingPointFormatStringDecoder, 1.5, "1.500000"),
+            (unified_logging.SignedIntegerFormatStringDecoder, -2, "-2"),
+            (unified_logging.UnsignedIntegerFormatStringDecoder, 3, "3"),
+        ):
+            data = struct.pack("<d" if isinstance(value, float) else "<i", value)
+            self.assertEqual(decoder_class().FormatValue(data), expected_string)
+
+        decoder = unified_logging.StringFormatStringDecoder()
+        self.assertEqual(decoder.FormatValue(b"text\x00"), "text")
+
+    def testSignpostStringValues(self):
+        """Tests the _GetStringValue function of the signpost decoders."""
+        for decoder in (
+            unified_logging.SignpostDescriptionAttributeFormatStringDecoder(),
+            unified_logging.SignpostTelemetryNumberFormatStringDecoder(),
+        ):
+            for specifier, value, expected_string in (
+                ("d", b"", ""),
+                ("f", struct.pack("<f", 1.5), "1.5"),
+                ("f", struct.pack("<d", 2.5), "2.5"),
+                ("f", b"abc", "<decode: unsupported value>"),
+                ("u", b"\xff", "255"),
+                ("u", b"abc", "<decode: unsupported value>"),
+                ("d", b"\xff", "-1"),
+                ("d", b"abc", "<decode: unsupported value>"),
+                ("s", b"text\x00", "text"),
+                ("s", b"\xff", "<decode: unsupported value>"),
+                ("y", b"a", "<decode: unsupported value>"),
+            ):
+                format_string_operator = unified_logging.FormatStringOperator(
+                    specifier=specifier
+                )
+                self.assertEqual(
+                    decoder._GetStringValue(
+                        value, format_string_operator=format_string_operator
+                    ),
+                    expected_string,
+                    (specifier, value),
+                )
+
+            self.assertEqual(decoder._GetStringValue(b"text"), "text")
 
 
 if __name__ == "__main__":
