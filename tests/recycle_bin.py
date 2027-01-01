@@ -1,7 +1,10 @@
 """Tests for Windows Recycle.Bin metadata ($I) files."""
 
+import io
+import struct
 import unittest
 
+from dtformats import errors
 from dtformats import recycle_bin
 
 from tests import test_lib
@@ -69,6 +72,27 @@ class RecycleBinMetadataFileTest(test_lib.BaseTestCase):
         self._SkipIfPathNotExists(test_file_path)
 
         test_file.Open(test_file_path)
+
+
+class RecycleBinMetadataFileErrorTest(test_lib.BaseTestCase):
+    """Windows Recycle.Bin metadata ($I) file error tests."""
+
+    # pylint: disable=protected-access
+
+    def testReadFileHeaderWithUnsupportedVersion(self):
+        """Tests the _ReadFileHeader function with an unsupported version."""
+        test_file = recycle_bin.RecycleBinMetadataFile()
+
+        data = struct.pack("<QQQ", 3, 0, 0)
+        with self.assertRaisesRegex(errors.ParseError, "format version: 3"):
+            test_file._ReadFileHeader(io.BytesIO(data))
+
+    def testReadOriginalFilenameWithCutData(self):
+        """Tests the _ReadOriginalFilename function with cut data."""
+        test_file = recycle_bin.RecycleBinMetadataFile()
+
+        with self.assertRaisesRegex(errors.ParseError, "original filename"):
+            test_file._ReadOriginalFilename(io.BytesIO(b"a\x00"), 1)
 
 
 if __name__ == "__main__":

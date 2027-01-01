@@ -33,6 +33,23 @@ class WindowsTaskSchedulerJobFileTest(test_lib.BaseTestCase):
 
         test_file.Open(test_file_path)
 
+    def testGetWindowsTaskConfiguration(self):
+        """Tests the GetWindowsTaskConfiguration function."""
+        test_file = job.WindowsTaskSchedulerJobFile()
+
+        test_file_path = self._GetTestFilePath(["wintask.job"])
+        self._SkipIfPathNotExists(test_file_path)
+
+        test_file.Open(test_file_path)
+        task_configuration = test_file.GetWindowsTaskConfiguration()
+        test_file.Close()
+
+        self.assertIsNotNone(task_configuration)
+        self.assertEqual(
+            task_configuration.application_name,
+            "C:\\Program Files (x86)\\Google\\Update\\GoogleUpdate.exe",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

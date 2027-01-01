@@ -101,6 +101,29 @@ class YAMLDebugDefinitionsFileTest(shared_test_lib.BaseTestCase):
 
         self.assertEqual(definitions[0].data_type_map, "test_data_type_map")
 
+    def testReadDefinitionWithInvalidValues(self):
+        """Tests the _ReadDefinition function with invalid values."""
+        test_definitions_file = yaml_definitions_file.YAMLDebugDefinitionsFile()
+        attribute = {"name": "path", "description": "Path", "format": "string"}
+
+        for definition_values, error_message in (
+            ({"data_type_map": "map", "bogus": 1}, "Undefined keys: bogus"),
+            ({"attributes": [attribute]}, "missing data type map"),
+            (
+                {"data_type_map": "map", "attributes": [attribute, attribute]},
+                "attribute: path already set",
+            ),
+            (
+                {
+                    "data_type_map": "map",
+                    "attributes": [dict(attribute, format="bogus")],
+                },
+                "unsupported format: bogus",
+            ),
+        ):
+            with self.assertRaisesRegex(errors.ParseError, error_message):
+                test_definitions_file._ReadDefinition(definition_values)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -523,5 +523,26 @@ class BinaryCookiesFileTest(test_lib.BaseTestCase):
         test_file.Open(test_file_path)
 
 
+class BinaryCookiesFileErrorTest(test_lib.BaseTestCase):
+    """Safari Cookies (Cookies.binarycookies) file error tests."""
+
+    # pylint: disable=protected-access
+
+    def testReadPageHeaderWithCutData(self):
+        """Tests the _ReadPage function with a cut page header."""
+        test_file = safari_cookies.BinaryCookiesFile()
+
+        with self.assertRaisesRegex(errors.ParseError, "page header"):
+            file_object = io.BytesIO(b"\x00\x00\x01\x00")
+            test_file._ReadPage(file_object, 0, 4)
+
+    def testReadRecordHeaderWithCutData(self):
+        """Tests the _ReadRecord function with a cut record header."""
+        test_file = safari_cookies.BinaryCookiesFile()
+
+        with self.assertRaisesRegex(errors.ParseError, "record header"):
+            test_file._ReadRecord(b"\x38\x00\x00\x00", 0)
+
+
 if __name__ == "__main__":
     unittest.main()
